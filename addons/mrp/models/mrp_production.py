@@ -473,9 +473,8 @@ class MrpProduction(models.Model):
     @api.depends('move_finished_ids.date_deadline')
     def _compute_date_deadline(self):
         for production in self:
-            deadline = min(production.move_finished_ids.filtered('date_deadline').mapped('date_deadline'), default=False)
-            if deadline:
-                production.date_deadline = deadline
+            if not production.date_deadline:
+                production.date_deadline = min(production.move_finished_ids.filtered('date_deadline').mapped('date_deadline'), default=False)
 
     @api.depends('workorder_ids.duration_expected')
     def _compute_duration_expected(self):
@@ -1658,13 +1657,15 @@ class MrpProduction(models.Model):
         moves_to_confirm._action_confirm(merge=False)
         workorder_to_confirm._action_confirm()
         workorder_to_confirm._set_cost_mode()
-        # run scheduler for moves forecasted to not have enough in stock
-        self.move_raw_ids.with_context(ignore_mo_ids=ignored_mo_ids + self.ids)._trigger_scheduler()
-        self.picking_ids.filtered(
-            lambda p: p.state not in ['cancel', 'done']).action_confirm()
         # Force confirm state only for draft production not for more advanced state like
-        # 'progress' (in case of backorders with some qty_producing)
+        # 'progress' (in case of backorders with some qty_producing). Done before running
+        # the scheduler, as it can merge new needs into these productions.
         self.filtered(lambda mo: mo.state == 'draft').state = 'confirmed'
+        # run scheduler for moves forecasted to not have enough in stock
+        ignored_mo_ids = ignored_mo_ids + self.ids
+        self.move_raw_ids.with_context(ignore_mo_ids=ignored_mo_ids)._trigger_scheduler()
+        self.picking_ids.with_context(ignore_mo_ids=ignored_mo_ids).filtered(
+            lambda p: p.state not in ['cancel', 'done']).action_confirm()
         return True
 
     def _link_workorders_and_moves(self):
@@ -2584,12 +2585,16 @@ class MrpProduction(models.Model):
 
         self.move_dest_ids.created_production_id = production.id
 
-        if 'confirmed' in self.mapped('state'):
+        to_confirm = 'confirmed' in self.mapped('state')
+        if to_confirm:
             production.move_raw_ids._adjust_procure_method()
             (production.move_raw_ids | production.move_finished_ids).write({'state': 'confirmed'})
-            production.action_confirm()
 
         self.with_context(skip_activity=True)._action_cancel()
+        # confirm after the cancel, or the reordering rules count the components of both the old and new MOs
+        if to_confirm:
+            production.action_confirm()
+
         self_sudo = self.sudo()
         groups = {production.production_group_id for production in self_sudo if production.production_group_id}
         self_sudo.production_group_id = False
